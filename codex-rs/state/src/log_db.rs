@@ -47,8 +47,11 @@ use crate::LogEntry;
 use crate::StateRuntime;
 
 const LOG_QUEUE_CAPACITY: usize = 512;
-const LOG_BATCH_SIZE: usize = 128;
-const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+// 2048 rows x 11 bind parameters stays under SQLite's default 32766 host
+// parameter limit for a single multi-row INSERT.
+const LOG_BATCH_SIZE: usize = 2048;
+const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+const LOG_FLUSH_BYTES: usize = 1024 * 1024;
 
 pub fn default_filter() -> Targets {
     Targets::new()
@@ -66,6 +69,9 @@ pub struct LogSinkQueueConfig {
     pub queue_capacity: usize,
     pub batch_size: usize,
     pub flush_interval: Duration,
+    /// Flush the buffer once it holds at least this much estimated log
+    /// content, so bursts persist promptly without waiting for the interval.
+    pub flush_bytes: usize,
 }
 
 impl Default for LogSinkQueueConfig {
@@ -74,6 +80,7 @@ impl Default for LogSinkQueueConfig {
             queue_capacity: LOG_QUEUE_CAPACITY,
             batch_size: LOG_BATCH_SIZE,
             flush_interval: LOG_FLUSH_INTERVAL,
+            flush_bytes: LOG_FLUSH_BYTES,
         }
     }
 }
@@ -88,6 +95,7 @@ impl LogSinkQueueConfig {
             } else {
                 self.flush_interval
             },
+            flush_bytes: self.flush_bytes.max(1),
         }
     }
 }
@@ -396,7 +404,8 @@ async fn run_inserter(
     mut receiver: mpsc::Receiver<LogDbCommand>,
     config: LogSinkQueueConfig,
 ) {
-    let mut buffer = Vec::with_capacity(config.batch_size);
+    let mut buffer = Vec::with_capacity(config.batch_size.min(LOG_QUEUE_CAPACITY));
+    let mut pending_bytes = 0usize;
     let mut ticker = tokio::time::interval(config.flush_interval);
     // Consume the immediate startup tick so entries flush after the interval.
     ticker.tick().await;
@@ -405,13 +414,23 @@ async fn run_inserter(
             maybe_command = receiver.recv() => {
                 match maybe_command {
                     Some(LogDbCommand::Entry(entry)) => {
+                        // WARN and ERROR entries flush right away so
+                        // diagnostics survive an abrupt process death.
+                        let urgent = entry.level.eq_ignore_ascii_case("WARN")
+                            || entry.level.eq_ignore_ascii_case("ERROR");
+                        pending_bytes += entry.estimated_bytes().max(0) as usize;
                         buffer.push(*entry);
-                        if buffer.len() >= config.batch_size {
+                        if urgent
+                            || pending_bytes >= config.flush_bytes
+                            || buffer.len() >= config.batch_size
+                        {
                             flush(&state_db, &mut buffer).await;
+                            pending_bytes = 0;
                         }
                     }
                     Some(LogDbCommand::Flush(reply)) => {
                         flush(&state_db, &mut buffer).await;
+                        pending_bytes = 0;
                         let _ = reply.send(());
                     }
                     None => {
@@ -422,6 +441,7 @@ async fn run_inserter(
             }
             _ = ticker.tick() => {
                 flush(&state_db, &mut buffer).await;
+                pending_bytes = 0;
             }
         }
     }
@@ -680,6 +700,7 @@ mod tests {
                 queue_capacity: 8,
                 batch_size: 2,
                 flush_interval: std::time::Duration::from_secs(60),
+                flush_bytes: 10 * 1024 * 1024,
             },
         );
 
@@ -729,6 +750,7 @@ mod tests {
                 queue_capacity: 8,
                 batch_size: 128,
                 flush_interval: std::time::Duration::from_millis(10),
+                flush_bytes: 10 * 1024 * 1024,
             },
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -746,6 +768,92 @@ mod tests {
         drop(guard);
 
         assert_eq!(after_interval[0].message.as_deref(), Some("interval-log"));
+
+        let _ = tokio::fs::remove_dir_all(codex_home).await;
+    }
+
+    #[tokio::test]
+    async fn configured_flush_bytes_flushes_without_explicit_flush() {
+        let codex_home = temp_codex_home();
+        let runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
+            .await
+            .expect("initialize runtime");
+        let layer = LogDbLayer::start_with_config(
+            runtime.clone(),
+            LogSinkQueueConfig {
+                queue_capacity: 8,
+                batch_size: 128,
+                flush_interval: std::time::Duration::from_secs(60),
+                flush_bytes: 1,
+            },
+        );
+
+        let guard = tracing_subscriber::registry()
+            .with(
+                layer
+                    .clone()
+                    .with_filter(Targets::new().with_default(tracing::Level::TRACE)),
+            )
+            .set_default();
+
+        tracing::info!("byte-threshold-log");
+        let after_bytes = wait_for_log_count(&runtime, /*expected*/ 1).await;
+        drop(guard);
+
+        assert_eq!(
+            after_bytes[0].message.as_deref(),
+            Some("byte-threshold-log")
+        );
+
+        let _ = tokio::fs::remove_dir_all(codex_home).await;
+    }
+
+    #[tokio::test]
+    async fn warn_level_flushes_buffered_logs_immediately() {
+        let codex_home = temp_codex_home();
+        let runtime = StateRuntime::init(codex_home.clone(), "test-provider".to_string())
+            .await
+            .expect("initialize runtime");
+        let layer = LogDbLayer::start_with_config(
+            runtime.clone(),
+            LogSinkQueueConfig {
+                queue_capacity: 8,
+                batch_size: 128,
+                flush_interval: std::time::Duration::from_secs(60),
+                flush_bytes: 10 * 1024 * 1024,
+            },
+        );
+
+        let guard = tracing_subscriber::registry()
+            .with(
+                layer
+                    .clone()
+                    .with_filter(Targets::new().with_default(tracing::Level::TRACE)),
+            )
+            .set_default();
+
+        tracing::trace!("buffered-trace-log");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert_eq!(
+            runtime
+                .query_logs(&crate::LogQuery::default())
+                .await
+                .expect("query logs before urgent event")
+                .len(),
+            0
+        );
+
+        tracing::warn!("urgent-warn-log");
+        let after_warn = wait_for_log_count(&runtime, /*expected*/ 2).await;
+        drop(guard);
+
+        assert_eq!(
+            after_warn
+                .iter()
+                .map(|row| row.message.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("buffered-trace-log"), Some("urgent-warn-log")]
+        );
 
         let _ = tokio::fs::remove_dir_all(codex_home).await;
     }

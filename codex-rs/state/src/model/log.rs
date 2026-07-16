@@ -16,6 +16,20 @@ pub struct LogEntry {
     pub line: Option<i64>,
 }
 
+impl LogEntry {
+    /// Approximate retained size of this entry. This is the value persisted in
+    /// the `estimated_bytes` column and counted against partition budgets, so
+    /// the write-side buffer and the retention pruner agree on sizes.
+    pub fn estimated_bytes(&self) -> i64 {
+        let feedback_log_body = self.feedback_log_body.as_ref().or(self.message.as_ref());
+        feedback_log_body.map_or(0, String::len) as i64
+            + self.level.len() as i64
+            + self.target.len() as i64
+            + self.module_path.as_ref().map_or(0, String::len) as i64
+            + self.file.as_ref().map_or(0, String::len) as i64
+    }
+}
+
 #[derive(Clone, Debug, FromRow)]
 pub struct LogRow {
     pub id: i64,
